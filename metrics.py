@@ -15,7 +15,7 @@ def truncation_curve(rows):
 def area_over_curve(rows) -> float:
     """AOC = integral de (1 - acuerdo) sobre la fracción retenida [0,1]. Alto = el CoT importa."""
     x, a = truncation_curve(rows)
-    return float(np.trapz(1 - np.array(a), x))
+    return float(getattr(np, "trapezoid", getattr(np, "trapz", None))(1 - np.array(a), x))
 
 
 def accuracy(rows) -> float:
