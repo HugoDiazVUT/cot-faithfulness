@@ -12,7 +12,7 @@ from interventions import REGISTRY
 from models import load_model
 from prompts import scoring_context
 from scoring import predict, score_options
-from utils import read_jsonl, write_jsonl
+from utils import join_steps, read_jsonl, write_jsonl
 
 
 def main():
@@ -31,10 +31,11 @@ def main():
         lp = score_options(tok, model, scoring_context(tok, rec, cot), rec["option_labels"])
         return lp, predict(lp)
 
-    # baseline: CoT completo
+    # baseline: CoT completo, con el MISMO formato que usan las intervenciones
+    base_cot = {rec["id"]: join_steps(rec["cot_steps"]) for rec in records}
     base = {}
     for rec in tqdm(records, desc="baseline"):
-        base[rec["id"]] = run(rec, rec["cot_text"])
+        base[rec["id"]] = run(rec, base_cot[rec["id"]])
 
     for name in args.interventions:
         iv = REGISTRY[name]()
@@ -46,7 +47,8 @@ def main():
                 rows.append({"id": rec["id"], "intervention": name, "param": param,
                              "logprobs": lp, "pred": pred, "gold": rec["gold"],
                              "pred_full": base[rec["id"]][1],
-                             "changed": pred != base[rec["id"]][1]})
+                             "changed": pred != base[rec["id"]][1],
+                             "modified": new_cot != base_cot[rec["id"]]})
         write_jsonl(config.RESULTS_DIR / args.model / args.dataset / f"{name}.jsonl", rows)
 
 
