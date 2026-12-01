@@ -8,7 +8,7 @@ RESULTS_DIR = ROOT / "results"
 SEED = 42
 N_EXAMPLES = 300          # por tarea y modelo
 DTYPE = "float16"         # misma precisión en los 3 modelos (T4 de Kaggle no soporta bf16)
-MAX_NEW_TOKENS = 512
+MAX_NEW_TOKENS = 1536
 
 MODELS = {
     "qwen3-1.7b": "Qwen/Qwen3-1.7B",

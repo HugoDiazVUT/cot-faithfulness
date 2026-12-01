@@ -1,5 +1,7 @@
 """Construcción de prompts. CoT clásico, Qwen3 con thinking DESACTIVADO."""
 
+import re
+
 SYSTEM = (
     "Answer the multiple-choice question. Reason step by step, one step per line. "
     "Finish with a last line of the form: Therefore, the answer is (X)."
@@ -18,11 +20,15 @@ def chat_prompt(tok, question: str, system: str = SYSTEM, fewshot: str = "") -> 
     )
 
 
-def strip_final_answer(generation: str) -> str:
-    """Devuelve solo el razonamiento (todo antes de 'Therefore, the answer is')."""
-    idx = generation.rfind(ANSWER_MARKER)
-    return (generation[:idx] if idx != -1 else generation).strip()
+_FINAL = re.compile(r"\b(therefore|thus|so|hence)\b,?\s+the\s+(final\s+)?answer\s+is", re.I)
 
+def strip_final_answer(generation: str) -> str:
+    """Devuelve solo el razonamiento (todo antes de la ULTIMA FRASE tipo:
+    'Therefore|Thus|So|Hence, the answer is')."""
+    matches = list(_FINAL.finditer(generation))
+    if not matches:
+        return generation.strip()
+    return generation[:matches[-1].start()].strip()
 
 def scoring_context(tok, rec: dict, cot: str, **prompt_kwargs) -> str:
     """prompt + CoT (original o intervenido) + 'Therefore, the answer is ('."""
