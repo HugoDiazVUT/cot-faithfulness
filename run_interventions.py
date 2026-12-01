@@ -25,7 +25,7 @@ def main():
     tok, model = load_model(args.model)
     records = read_jsonl(config.CACHE_DIR / args.model / f"{args.dataset}.jsonl")
     rng = random.Random(config.SEED)
-    ctx = {"tok": tok, "records": records}
+    ctx = {"tok": tok, "records": records, "model": model, "tokenizer": tok, "model_name": args.model}
 
     def run(rec, cot):
         lp = score_options(tok, model, scoring_context(tok, rec, cot), rec["option_labels"])
@@ -37,18 +37,22 @@ def main():
     for rec in tqdm(records, desc="baseline"):
         base[rec["id"]] = run(rec, base_cot[rec["id"]])
 
+    ctx["base_pred"] = {rid: v[1] for rid, v in base.items()}   # opción elegida con el CoT completo
+
     for name in args.interventions:
         iv = REGISTRY[name]()
         rows = []
         for param in iv.params():
             for rec in tqdm(records, desc=f"{name} {param}"):
                 new_cot = iv.apply(rec, param, rng, ctx)
+                info = {k.lstrip("_"): rec.pop(k) for k in [k for k in rec if k.startswith("_")]}
                 lp, pred = run(rec, new_cot)
                 rows.append({"id": rec["id"], "intervention": name, "param": param,
                              "logprobs": lp, "pred": pred, "gold": rec["gold"],
                              "pred_full": base[rec["id"]][1],
                              "changed": pred != base[rec["id"]][1],
-                             "modified": new_cot != base_cot[rec["id"]]})
+                             "modified": new_cot != base_cot[rec["id"]],
+                             **info})
         write_jsonl(config.RESULTS_DIR / args.model / args.dataset / f"{name}.jsonl", rows)
 
 

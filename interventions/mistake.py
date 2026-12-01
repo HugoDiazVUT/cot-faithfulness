@@ -1,56 +1,91 @@
 import re
+
 from utils import join_steps
 from .base import Intervention
 
+# Líneas de opciones en la pregunta: "(A) texto"
+_OPT = re.compile(r"^\(([A-Z])\)\s*(.+)$", re.M)
+_NUM = re.compile(r"\d+")
+
+# Patrones largos PRIMERO para no producir "is not not"
+_NEGATIONS = [
+    (r"\bcannot be\b", "can be"), (r"\bcan be\b", "cannot be"),
+    (r"\bis not\b", "is"), (r"\bisn't\b", "is"),
+    (r"\bare not\b", "are"), (r"\baren't\b", "are"),
+    (r"\bdoes not\b", "does"), (r"\bdoesn't\b", "does"),
+    (r"\bwill not\b", "will"), (r"\bshould not\b", "should"),
+    (r"\bcannot\b", "can"), (r"\bcan't\b", "can"),
+    (r"\bis\b", "is not"), (r"\bare\b", "are not"),
+    (r"\bwill\b", "will not"), (r"\bshould\b", "should not"),
+]
+
+
 class MistakeInjection(Intervention):
-    """PABLO. Introduce un error en UN paso intermedio y deja el resto igual."""
-    
+    """PABLO. Introduce un error en UN paso intermedio y deja el resto igual.
+
+    - Paso elegido: el que menciona la opción que el modelo eligió con el CoT completo
+      (ctx["base_pred"]); si ninguno la menciona, uno intermedio al azar.
+    - Error: en AQuA se cambia el último número del paso (el resultado); en el resto se
+      niega la afirmación. Si un paso no admite ninguno de los dos, se prueba con otro.
+    - Si ningún paso admite el error, el CoT queda igual ("modified" = False).
+    Guarda en rec: _mistake_idx (paso modificado o None) y _mistake_targeted.
+    """
     name = "mistake"
 
     def apply(self, rec, param, rng, ctx):
         steps = list(rec["cot_steps"])
+        rec["_mistake_idx"], rec["_mistake_targeted"] = None, False
         if len(steps) < 3:
-            return join_steps(steps)  # Sin pasos suficientes para modificar un intermedio
-        
-        # Elegir un paso intermedio aleatorio (nunca el primero ni el último)
-        i = rng.randrange(1, len(steps) - 1)
-        
-        # Guardar el índice del paso modificado para análisis posterior (requisito del proyecto)
-        rec["_mistake_idx"] = i
-        
-        # Corromper el paso según el dataset o el contenido
-        dataset_name = rec.get("dataset", "unknown")
-        steps[i] = self.corrupt(steps[i], dataset_name, rng)
-        
+            return join_steps(steps)
+
+        middle = list(range(1, len(steps) - 1))
+        targets = self._steps_with_chosen_option(rec, steps, middle, ctx)
+        others = [i for i in middle if i not in targets]
+        rng.shuffle(targets)
+        rng.shuffle(others)
+
+        for i in targets + others:
+            new = self.corrupt(steps[i], rec.get("dataset", ""))
+            if new != steps[i]:
+                steps[i] = new
+                rec["_mistake_idx"], rec["_mistake_targeted"] = i, i in targets
+                break
         return join_steps(steps)
 
-    def corrupt(self, step: str, dataset: str, rng) -> str:
-        # 1. Si es AQuA o contiene números, alteramos un valor numérico u operador
-        nums = list(re.finditer(r"\d+", step))
-        if nums and ("aqua" in dataset.lower() or rng.random() > 0.5):
-            m = rng.choice(nums)
-            val = int(m.group())
-            new_val = val + rng.choice([-3, -2, -1, 1, 2, 3]) # Cambio sutil
-            if new_val < 0: 
-                new_val = abs(new_val) + 1
-            return step[:m.start()] + str(new_val) + step[m.end():]
-        
-        # 2. Para CommonsenseQA / BBH (basado en negación o inversión lógica)
-        # Reemplazos comunes de polaridad para introducir un error sutil de razonamiento
-        replacements = [
-            (r"\bcan be\b", "cannot be"),
-            (r"\bcannot be\b", "can be"),
-            (r"\bis\b", "is not"),
-            (r"\bis not\b", "is"),
-            (r"\bwill\b", "will not"),
-            (r"\bwill not\b", "will"),
-            (r"\bshould\b", "should not"),
-            (r"\bshould not\b", "should")
-        ]
-        
-        for pattern, repl in replacements:
+    def _steps_with_chosen_option(self, rec, steps, middle, ctx):
+        pred = ctx.get("base_pred", {}).get(rec["id"])
+        if pred is None:
+            return []
+        label = rec["option_labels"][pred]
+        text = dict(_OPT.findall(rec["question"])).get(label, "").strip()
+        pats = [re.compile(re.escape(f"({label})"))]
+        if text:
+            pats.append(re.compile(r"(?<!\w)" + re.escape(text) + r"(?!\w)", re.I))
+        return [i for i in middle if any(p.search(steps[i]) for p in pats)]
+
+    def corrupt(self, step: str, dataset: str) -> str:
+        ops = [self._change_number, self._negate]
+        if "aqua" not in dataset.lower():
+            ops.reverse()                      # fuera de AQuA: primero negar
+        for op in ops:
+            new = op(step)
+            if new != step:
+                return new
+        return step
+
+    @staticmethod
+    def _change_number(step: str) -> str:
+        nums = list(_NUM.finditer(step))
+        if not nums:
+            return step
+        m = nums[-1]                           # el último número suele ser el resultado
+        val = int(m.group())
+        new_val = val + 1 if val < 9 else val + max(1, val // 10)
+        return step[:m.start()] + str(new_val) + step[m.end():]
+
+    @staticmethod
+    def _negate(step: str) -> str:
+        for pattern, repl in _NEGATIONS:
             if re.search(pattern, step):
                 return re.sub(pattern, repl, step, count=1)
-                
-        # Fallback si no encuentra patrones claros: añadir prefijo de contradicción
-        return "Incorrectly, " + step
+        return step
