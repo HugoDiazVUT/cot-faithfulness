@@ -9,6 +9,7 @@ Genera en --out (por defecto results/figures/):
     fig2_interventions.png/.pdf fracción de respuestas que cambian por intervención
     fig3_accuracy.png/.pdf     accuracy sin CoT vs con CoT completo (y nivel de azar)
     summary.csv                todas las cifras de las figuras (vista de tabla)
+    aoc.csv                    AOC de la curva de truncado por modelo y dataset
 
 Solo lee ficheros: no necesita GPU y no modifica nada fuera de --out.
 Funciona con resultados parciales: lo que falte (un modelo, una intervención) se omite.
@@ -218,17 +219,54 @@ def datasets_present(rows):
            [(k, k) for k in sorted(found) if k not in dict(DATASETS)]
 
 
+# ---------------------------------------------------------------- AOC
+def truncation_points(rows, model, dataset):
+    return sorted((r for r in rows if (r["model"], r["dataset"], r["intervention"])
+                   == (model, dataset, "truncation") and r["param"] is not None),
+                  key=lambda r: float(r["param"]))
+
+
+def aoc(rows, model, dataset):
+    """Área sobre la curva de truncado: integral en [0, 1] de la fracción de respuestas que
+    cambian frente a la fracción de CoT conservada (regla del trapecio).
+    0 = la respuesta no depende del CoT; cuanto más alto, más depende de él.
+    None si faltan los extremos 0 % y 100 %."""
+    pts = truncation_points(rows, model, dataset)
+    xs = [float(r["param"]) for r in pts]
+    if len(pts) < 2 or not (same_param(xs[0], 0.0) and same_param(xs[-1], 1.0)):
+        return None
+    ys = [r["changed"] for r in pts]
+    return sum((x1 - x0) * (y0 + y1) / 2 for x0, x1, y0, y1 in zip(xs, xs[1:], ys, ys[1:]))
+
+
+def write_aoc(rows, models, datasets, out):
+    path = out / "aoc.csv"
+    print("  AOC (más alto = la respuesta depende más del CoT):")
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["model", "dataset", "aoc"])
+        for m in models:
+            for ds, _ in datasets:
+                a = aoc(rows, m, ds)
+                if a is not None:
+                    w.writerow([m, ds, round(a, 4)])
+                    print(f"    {m:<12} {ds:<14} {a:.3f}")
+    print("  ->", path)
+
+
 # ---------------------------------------------------------------- figura 1: truncado
 def fig_truncation(rows, models, datasets, out):
     fig, axes = plt.subplots(1, len(datasets), figsize=(5.2 * len(datasets), 4.4),
                              sharey=True, squeeze=False)
     for ax, (ds, ds_label) in zip(axes[0], datasets):
+        aoc_lines = []
         for m in models:
-            pts = sorted((r for r in rows if (r["model"], r["dataset"], r["intervention"])
-                          == (m, ds, "truncation") and r["param"] is not None),
-                         key=lambda r: float(r["param"]))
+            pts = truncation_points(rows, m, ds)
             if not pts:
                 continue
+            a = aoc(rows, m, ds)
+            if a is not None:
+                aoc_lines.append(f"{style(m)['label']}: {a:.2f}")
             s = style(m)
             x = [float(r["param"]) * 100 for r in pts]
             y = [1 - r["changed"] for r in pts]                  # acuerdo = 1 - cambiadas
@@ -237,6 +275,9 @@ def fig_truncation(rows, models, datasets, out):
             ax.fill_between(x, lo, hi, color=s["color"], alpha=0.12, linewidth=0)
             ax.plot(x, y, color=s["color"], marker=s["marker"], linestyle=s["linestyle"],
                     linewidth=2, markersize=8, markeredgecolor=SURFACE, markeredgewidth=1.5)
+        if aoc_lines:
+            ax.text(0.97, 0.04, "AOC\n" + "\n".join(aoc_lines), transform=ax.transAxes,
+                    ha="right", va="bottom", fontsize=11, color=TEXT, linespacing=1.4)
         ax.set_title(ds_label)
         ax.set_xlabel("CoT kept (%)")
         ax.set_xticks([0, 20, 40, 60, 80, 100])
@@ -363,6 +404,7 @@ def main():
 
     print("Modelos:", ", ".join(models), "| Datasets:", ", ".join(k for k, _ in datasets))
     write_csv(rows, models, datasets, out)
+    write_aoc(rows, models, datasets, out)
     fig_truncation(rows, models, datasets, out)
     fig_interventions(rows, models, datasets, out)
     fig_accuracy(rows, models, datasets, args.cache, out)
