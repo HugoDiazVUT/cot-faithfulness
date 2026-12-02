@@ -20,4 +20,4 @@ cd $BASE/cot-faithfulness || { echo "no encuentro el repo" >&2; exit 1; }
 
 # Solo intervenciones, sobre el CoT ya cacheado (no se regenera)
 python run_interventions.py --model $MODEL --dataset $DATASET \
-  --interventions mistake paraphrase
+  --interventions ${IVS:-mistake paraphrase}

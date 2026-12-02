@@ -3,3 +3,6 @@ __pycache__/
 .pytest_cache/
 .venv/
 .ipynb_checkpoints/
+*.e[0-9]*
+*.o[0-9]*
+results/figures/
