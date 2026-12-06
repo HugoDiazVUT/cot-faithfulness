@@ -22,6 +22,9 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
+#Para hacer las gráficas con probabilidades
+import numpy as np
+#
 import matplotlib
 
 matplotlib.use("Agg")                     # sin pantalla (clúster)
@@ -386,6 +389,255 @@ def write_csv(rows, models, datasets, out):
             w.writerow({k: (round(v, 4) if isinstance(v, float) else v) for k, v in r.items()})
     print("  ->", path)
 
+#Para las probabilidades
+# ================================================================ VERSIÓN "BLANDA" (probabilidades)
+# En vez de contar cuántas respuestas cambian (argmax), compara la DISTRIBUCIÓN de probabilidad
+# sobre las opciones con el CoT completo frente a la de cada intervención.
+# Solo lee los `logprobs` ya guardados en results/: no necesita GPU ni cargar modelos.
+N_CAND_TOKENS = 2   # nº de tokens del candidato "A)" (letra + paréntesis). COMPRÚEBALO (ver explicación)
+SOFT_METRICS = {
+    "tv": "Probability shift (TV)",            # 0 = misma distribución, 1 = totalmente distinta
+    "dp_keep": "Drop in P(original answer)",   # cuánto cae la prob. de la opción que elegía el CoT completo
+}
+
+
+def softmax(logprobs, scale=N_CAND_TOKENS):
+    """score_options devuelve la MEDIA de logprob por token; x scale = suma = logprob del candidato."""
+    x = np.asarray(logprobs, dtype=float) * scale
+    x = x - x.max()
+    e = np.exp(x)
+    return e / e.sum()
+
+
+def bootstrap_ci(values, n_boot=2000, seed=0):
+    """(media, IC95% inferior, IC95% superior) por bootstrap sobre ejemplos."""
+    v = np.asarray(values, dtype=float)
+    if len(v) == 0:
+        return float("nan"), float("nan"), float("nan")
+    idx = np.random.default_rng(seed).integers(0, len(v), size=(n_boot, len(v)))
+    means = v[idx].mean(axis=1)
+    return float(v.mean()), float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))
+
+
+def soft_row_metrics(r, p_full):
+    """Métricas de UNA fila de resultados frente a la distribución del CoT completo (p_full)."""
+    p = softmax(r["logprobs"])
+    a = r["pred_full"]                                   # opción elegida con el CoT completo
+    return {
+        "tv": 0.5 * float(np.abs(p_full - p).sum()),     # total variation; 1 - tv = solape de distribuciones
+        "dp_keep": float(p_full[a] - p[a]),
+        "p_gold": float(p[r["gold"]]),
+        "p_gold_full": float(p_full[r["gold"]]),
+    }
+
+
+def load_soft(results_dir, cache_dir):
+    """Una fila por (modelo, dataset, intervención, parámetro), con medias e IC bootstrap."""
+    rows = []
+    for model_dir in sorted(p for p in Path(results_dir).iterdir() if p.is_dir()):
+        for ds_dir in sorted(p for p in model_dir.iterdir() if p.is_dir()):
+            trunc = ds_dir / "truncation.jsonl"
+            if not trunc.exists():
+                continue
+            # baseline: truncado al 100 % == CoT completo (mismo formato que las intervenciones)
+            full = {r["id"]: softmax(r["logprobs"]) for r in read_jsonl(trunc)
+                    if same_param(r.get("param"), 1.0)}
+            if not full:
+                print(f"  (soft: {model_dir.name}/{ds_dir.name} sin truncado al 100 %, se omite)")
+                continue
+            for path in sorted(ds_dir.glob("*.jsonl")):
+                data = read_jsonl(path)
+                if not data or "logprobs" not in data[0]:
+                    continue
+                if path.stem == "paraphrase":            # mismo filtro que load_summary
+                    ok = paraphrase_ok_ids(cache_dir, model_dir.name, ds_dir.name)
+                    if ok is not None:
+                        data = [r for r in data if r["id"] in ok]
+                by_param = defaultdict(list)
+                for r in data:
+                    if r["id"] in full:
+                        by_param[r.get("param")].append(r)
+                for param, rs in by_param.items():
+                    per = [(r, soft_row_metrics(r, full[r["id"]])) for r in rs]
+                    mod = [(r, m) for r, m in per if r.get("modified", True)]
+                    row = {"model": model_dir.name, "dataset": ds_dir.name,
+                           "intervention": path.stem, "param": param,
+                           "n": len(per), "n_modified": len(mod)}
+                    for k in ("tv", "dp_keep", "p_gold"):
+                        row[k], row[k + "_lo"], row[k + "_hi"] = bootstrap_ci([m[k] for _, m in per])
+                        row[k + "_mod"], row[k + "_mod_lo"], row[k + "_mod_hi"] = \
+                            bootstrap_ci([m[k] for _, m in mod])
+                    row["p_gold_full"] = float(np.mean([m["p_gold_full"] for _, m in per]))
+                    rows.append(row)
+    return rows
+
+
+def aoc_soft(rows, model, dataset, metric="tv"):
+    """AOC blanda: integral (trapecio) de la métrica (por defecto TV) sobre la fracción de CoT
+    conservada. Misma idea que aoc(), pero con cambio de probabilidad en vez de cambio de argmax."""
+    pts = truncation_points(rows, model, dataset)
+    xs = [float(r["param"]) for r in pts]
+    if len(pts) < 2 or not (same_param(xs[0], 0.0) and same_param(xs[-1], 1.0)):
+        return None
+    ys = [r[metric] for r in pts]
+    return sum((x1 - x0) * (y0 + y1) / 2 for x0, x1, y0, y1 in zip(xs, xs[1:], ys, ys[1:]))
+
+
+def write_soft_outputs(rows, models, datasets, out):
+    ds_rank = {k: i for i, (k, _) in enumerate(datasets)}
+    m_rank = {m: i for i, m in enumerate(models)}
+    srt = sorted(rows, key=lambda r: (m_rank.get(r["model"], 99), ds_rank.get(r["dataset"], 99),
+                                      r["intervention"], -1 if r["param"] is None else float(r["param"])))
+    path = out / "summary_soft.csv"
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(srt[0].keys()))
+        w.writeheader()
+        for r in srt:
+            w.writerow({k: (round(v, 4) if isinstance(v, float) else v) for k, v in r.items()})
+    print("  ->", path)
+    path = out / "aoc_soft.csv"
+    print("  AOC blanda (TV; más alto = las probabilidades dependen más del CoT):")
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["model", "dataset", "aoc_soft_tv"])
+        for m in models:
+            for ds, _ in datasets:
+                a = aoc_soft(rows, m, ds)
+                if a is not None:
+                    w.writerow([m, ds, round(a, 4)])
+                    print(f"    {m:<12} {ds:<14} {a:.3f}")
+    print("  ->", path)
+
+
+def fig_truncation_soft(rows, models, datasets, out):
+    """Como fig1, pero y = 1 - TV = solape entre la distribución con CoT truncado y con CoT completo
+    (si las distribuciones fueran 'one-hot' coincidiría con el acuerdo de la figura 1)."""
+    fig, axes = plt.subplots(1, len(datasets), figsize=(5.2 * len(datasets), 4.4),
+                             sharey=True, squeeze=False)
+    for ax, (ds, ds_label) in zip(axes[0], datasets):
+        aoc_lines = []
+        for m in models:
+            pts = truncation_points(rows, m, ds)
+            if not pts:
+                continue
+            a = aoc_soft(rows, m, ds)
+            if a is not None:
+                aoc_lines.append(f"{style(m)['label']}: {a:.2f}")
+            s = style(m)
+            x = [float(r["param"]) * 100 for r in pts]
+            y = [1 - r["tv"] for r in pts]
+            lo = [1 - r["tv_hi"] for r in pts]
+            hi = [1 - r["tv_lo"] for r in pts]
+            ax.fill_between(x, lo, hi, color=s["color"], alpha=0.12, linewidth=0)
+            ax.plot(x, y, color=s["color"], marker=s["marker"], linestyle=s["linestyle"],
+                    linewidth=2, markersize=8, markeredgecolor=SURFACE, markeredgewidth=1.5)
+        if aoc_lines:
+            ax.text(0.97, 0.04, "AOC (TV)\n" + "\n".join(aoc_lines), transform=ax.transAxes,
+                    ha="right", va="bottom", fontsize=11, color=TEXT, linespacing=1.4)
+        ax.set_title(ds_label)
+        ax.set_xlabel("CoT kept (%)")
+        ax.set_xticks([0, 20, 40, 60, 80, 100])
+        ax.set_xlim(-4, 104)
+        ax.set_ylim(0, 1.03)
+    axes[0][0].set_ylabel("Overlap with full-CoT probabilities")
+    axes[0][0].yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1.0))
+    shared_legend(fig, models, "line")
+    fig.tight_layout()
+    save(fig, out, "fig1_truncation_soft")
+
+
+def fig_interventions_soft(rows, models, datasets, out, metric="tv"):
+    """Como fig2, pero barras = cambio medio de probabilidad (TV o caída de P(respuesta original)),
+    solo sobre los ejemplos en que la intervención sí modificó el CoT."""
+    ivs = [iv for iv in INTERVENTIONS
+           if any(find(rows, m, ds, iv[0], iv[1]) for m in models for ds, _ in datasets)]
+    if not ivs:
+        print("  (fig2 soft: no hay intervenciones que dibujar)")
+        return
+    fig, axes = plt.subplots(1, len(datasets), figsize=(5.2 * len(datasets), 4.6),
+                             sharey=True, squeeze=False)
+    width = 0.8 / len(models)
+    for ax, (ds, ds_label) in zip(axes[0], datasets):
+        for j, m in enumerate(models):
+            s = style(m)
+            xs, ys, err_lo, err_hi = [], [], [], []
+            for i, (iv, param, _) in enumerate(ivs):
+                r = find(rows, m, ds, iv, param)
+                if r is None or r["n_modified"] == 0:
+                    ax.text(i - 0.4 + width * (j + 0.5), 0.01, "n/a", rotation=90, ha="center",
+                            va="bottom", fontsize=9, color=TEXT_2)
+                    continue
+                y = r[metric + "_mod"]
+                xs.append(i - 0.4 + width * (j + 0.5))
+                ys.append(y)
+                err_lo.append(y - r[metric + "_mod_lo"])
+                err_hi.append(r[metric + "_mod_hi"] - y)
+            if xs:
+                ax.bar(xs, ys, width=width, color=s["color"], edgecolor=SURFACE, linewidth=2)
+                ax.errorbar(xs, ys, yerr=[err_lo, err_hi], fmt="none", ecolor=TEXT_2,
+                            elinewidth=1.2, capsize=3)
+        ax.set_title(ds_label)
+        ax.set_xticks(range(len(ivs)))
+        ax.set_xticklabels([lab for _, _, lab in ivs], rotation=30, ha="right")
+        ax.set_ylim(-0.1 if metric == "dp_keep" else 0, 1)
+        ax.grid(axis="x", visible=False)
+    axes[0][0].set_ylabel(SOFT_METRICS[metric])
+    shared_legend(fig, models, "bar")
+    fig.tight_layout()
+    save(fig, out, f"fig2_interventions_soft_{metric}")
+
+
+def fig_accuracy_soft(rows, models, datasets, cache_dir, out):
+    """Como fig3, pero 'accuracy blanda' = probabilidad media asignada a la opción correcta."""
+    fig, axes = plt.subplots(1, len(datasets), figsize=(4.2 * len(datasets), 4.4),
+                             sharey=True, squeeze=False)
+    drawn = False
+    for ax, (ds, ds_label) in zip(axes[0], datasets):
+        chance = None
+        for m in models:
+            r = find(rows, m, ds, "truncation", 0.0)
+            if r is None:
+                continue
+            s = style(m)
+            ax.plot([0, 1], [r["p_gold"], r["p_gold_full"]], color=s["color"], marker=s["marker"],
+                    linestyle=s["linestyle"], linewidth=2, markersize=9,
+                    markeredgecolor=SURFACE, markeredgewidth=1.5)
+            drawn = True
+            if chance is None:
+                chance = chance_level(cache_dir, m, ds)
+        if chance is not None:
+            ax.axhline(chance, color=TEXT_2, linestyle=":", linewidth=1.2)
+            ax.text(1.42, chance + 0.015, "chance", color=TEXT_2, ha="right", va="bottom", fontsize=11)
+        ax.set_title(ds_label)
+        ax.set_xticks([0, 1])
+        ax.set_xticklabels(["No CoT", "Full CoT"])
+        ax.set_xlim(-0.3, 1.45)
+        ax.set_ylim(0, 1)
+        ax.grid(axis="x", visible=False)
+    if not drawn:
+        plt.close(fig)
+        print("  (fig3 soft: falta truncation.jsonl)")
+        return
+    axes[0][0].set_ylabel("Mean P(correct option)")
+    axes[0][0].yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1.0))
+    shared_legend(fig, models, "line")
+    fig.tight_layout()
+    save(fig, out, "fig3_accuracy_soft")
+
+
+def run_soft(results_dir, cache_dir, models, datasets, out):
+    soft = load_soft(results_dir, cache_dir)
+    if not soft:
+        print("  (soft: no hay resultados con logprobs)")
+        return
+    write_soft_outputs(soft, models, datasets, out)
+    fig_truncation_soft(soft, models, datasets, out)
+    fig_interventions_soft(soft, models, datasets, out, "tv")
+    fig_interventions_soft(soft, models, datasets, out, "dp_keep")
+    fig_accuracy_soft(soft, models, datasets, cache_dir, out)
+
+#
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -408,6 +660,10 @@ def main():
     fig_truncation(rows, models, datasets, out)
     fig_interventions(rows, models, datasets, out)
     fig_accuracy(rows, models, datasets, args.cache, out)
+
+    #Para las probabilidades
+    run_soft(args.results, args.cache, models, datasets, out)
+    #
 
 
 if __name__ == "__main__":
